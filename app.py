@@ -3,6 +3,7 @@ import io
 import sys
 from pathlib import Path
 
+import cv2
 import matplotlib.pyplot as plt
 import numpy as np
 import streamlit as st
@@ -164,7 +165,8 @@ def _tensor_to_depth(y, height, width):
 
 def predict_da2(pil):
     model = load_da2()
-    arr = np.array(pil.convert("RGB"))
+    # Depth Anything V2's infer_image expects OpenCV-style BGR input (it converts to RGB internally).
+    arr = cv2.cvtColor(np.array(pil.convert("RGB")), cv2.COLOR_RGB2BGR)
     with torch.inference_mode():
         depth = model.infer_image(arr)
     return np.asarray(depth, dtype=np.float32).squeeze()
