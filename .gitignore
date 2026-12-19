@@ -1,0 +1,15 @@
+# Model checkpoints (downloaded by setup.py, ~1 GB total)
+models/
+*.part
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
