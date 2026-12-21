@@ -6,6 +6,7 @@ from pathlib import Path
 import cv2
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 import streamlit as st
 import torch
 from PIL import Image
@@ -249,3 +250,194 @@ for i, (name, subtitle, fn, explanation) in enumerate(methods, 1):
             mime="image/png",
             key=f"download_{i}",
         )
+
+
+def _load_ground_truth(upload, png_units_per_meter):
+    """Read a ground-truth depth map in meters from a .npy file or a PNG (PNG value = meters * units)."""
+    data = upload.getvalue()
+    if upload.name.lower().endswith(".npy"):
+        gt = np.load(io.BytesIO(data), allow_pickle=False)
+    else:
+        gt = np.asarray(Image.open(io.BytesIO(data)), dtype=np.float32) / png_units_per_meter
+    gt = np.asarray(gt, dtype=np.float32)
+    if gt.ndim != 2:
+        raise ValueError(f"Ground-truth depth must be a single 2-D map, got shape {gt.shape}.")
+    return gt
+
+
+def _align_disparity(pred, gt_disp, valid):
+    """Fit scale s and shift t so that s * pred + t matches the ground-truth disparity on valid pixels."""
+    p = pred[valid].astype(np.float64)
+    g = gt_disp[valid].astype(np.float64)
+    A = np.stack([p, np.ones_like(p)], axis=1)
+    s, t = np.linalg.lstsq(A, g, rcond=None)[0]
+    return (s * pred + t).astype(np.float32)
+
+
+def _depth_metrics(pred, gt, valid):
+    p, g = pred[valid], gt[valid]
+    ratio = np.maximum(p / g, g / p)
+    return {
+        "AbsRel": float(np.mean(np.abs(p - g) / g)),
+        "RMSE": float(np.sqrt(np.mean((p - g) ** 2))),
+        "MAE": float(np.mean(np.abs(p - g))),
+        "δ1": float(np.mean(ratio < 1.25)),
+    }
+
+
+def _edge_mask(depth, valid, keep=0.10):
+    log_d = np.log(np.where(valid, depth, np.median(depth[valid])))
+    gy, gx = np.gradient(log_d)
+    mag = np.hypot(gx, gy)
+    thr = np.quantile(mag, 1.0 - keep)
+    return (mag >= thr) & (mag > 0)
+
+
+def _boundary_f1(pred, gt, valid, tol=2):
+    pe = _edge_mask(pred, valid)
+    ge = _edge_mask(gt, valid)
+
+    def dilate(mask):
+        t = torch.from_numpy(mask.astype(np.float32))[None, None]
+        return torch.nn.functional.max_pool2d(t, 2 * tol + 1, 1, tol)[0, 0].numpy() > 0
+
+    precision = np.sum(pe & dilate(ge)) / max(np.sum(pe), 1)
+    recall = np.sum(ge & dilate(pe)) / max(np.sum(ge), 1)
+    return float(2 * precision * recall / (precision + recall)) if precision + recall > 0 else 0.0
+
+
+def _backproject(depth, valid, focal):
+    h, w = depth.shape
+    ys, xs = np.mgrid[0:h, 0:w]
+    z = depth[valid]
+    x = (xs[valid] - w / 2) * z / focal
+    y = (ys[valid] - h / 2) * z / focal
+    return np.stack([x, y, z], axis=1).astype(np.float32)
+
+
+def _chamfer(pred, gt, valid, focal, max_points=4000, seed=0):
+    rng = np.random.default_rng(seed)
+    P = _backproject(pred, valid, focal)
+    G = _backproject(gt, valid, focal)
+    P = P[rng.choice(len(P), min(max_points, len(P)), replace=False)]
+    G = G[rng.choice(len(G), min(max_points, len(G)), replace=False)]
+    d = torch.cdist(torch.from_numpy(P), torch.from_numpy(G)) ** 2
+    return float(d.min(dim=1).values.mean() + d.min(dim=0).values.mean())
+
+
+def evaluate_depth(raw, gt, focal):
+    """Align one model's relative output to the ground truth and score it.
+
+    The model output is treated as relative inverse depth (disparity). It is aligned to the
+    ground-truth disparity with one scale and one shift, then converted back to depth.
+    """
+    valid = np.isfinite(gt) & (gt > 1e-3)
+    gt_disp = np.where(valid, 1.0 / np.maximum(gt, 1e-6), 0.0).astype(np.float32)
+    aligned = _align_disparity(raw, gt_disp, valid)
+    pred = (1.0 / np.maximum(aligned, 1e-3)).astype(np.float32)
+    metrics = _depth_metrics(pred, gt, valid)
+    metrics["Boundary F1"] = _boundary_f1(pred, gt, valid)
+    metrics["Chamfer"] = _chamfer(pred, gt, valid, focal)
+    return metrics, pred
+
+
+EVAL_METHODS = [("Depth Anything V2", predict_da2), ("DPT", predict_dpt), ("MiDaS", predict_midas)]
+METRIC_NAMES = ["AbsRel", "RMSE", "MAE", "δ1", "Boundary F1", "Chamfer"]
+LOWER_IS_BETTER = {"AbsRel", "RMSE", "MAE", "Chamfer"}
+BAR_COLORS = ["#8b5cf6", "#00d9ff", "#f59e0b"]
+
+
+def plot_metric_bars(rows):
+    names = list(rows.keys())
+    fig, axes = plt.subplots(2, 3, figsize=(11, 6.6))
+    axes = axes.ravel()
+    fig.patch.set_alpha(0)
+    for ax, metric in zip(axes, METRIC_NAMES):
+        values = [rows[n][metric] for n in names]
+        ax.bar(range(len(names)), values, color=BAR_COLORS[: len(names)])
+        arrow = "↓" if metric in LOWER_IS_BETTER else "↑"
+        ax.set_title(f"{metric} {arrow}", color="#f8f5ff", fontsize=10)
+        ax.set_xticks(range(len(names)))
+        ax.set_xticklabels(names, rotation=25, ha="right", color="#f4f3ff", fontsize=8)
+        ax.tick_params(axis="y", colors="#f4f3ff", labelsize=8)
+        ax.set_facecolor("none")
+        for spine in ax.spines.values():
+            spine.set_color("#51458a")
+    fig.tight_layout()
+    return fig
+
+
+def error_map(pred, gt, valid):
+    rel = np.where(valid, np.abs(pred - gt) / np.maximum(gt, 1e-6), 0.0)
+    vmax = np.percentile(rel[valid], 95) if valid.any() else 1.0
+    norm = np.clip(rel / max(vmax, 1e-6), 0.0, 1.0)
+    return (plt.get_cmap("magma")(norm)[..., :3] * 255).astype(np.uint8)
+
+
+st.markdown("---")
+st.markdown("## 04 · Evaluation against ground truth")
+st.write(
+    "Upload one RGB image and its ground-truth depth. Every model runs on that image, is aligned "
+    "to the ground truth (one scale and one shift, fitted in disparity), and is scored with the same metrics."
+)
+
+eval_cols = st.columns(3)
+with eval_cols[0]:
+    eval_rgb = st.file_uploader("RGB image", type=["png", "jpg", "jpeg", "webp"], key="eval_rgb")
+with eval_cols[1]:
+    eval_gt = st.file_uploader("Ground-truth depth (.npy in meters, or PNG)", type=["npy", "png"], key="eval_gt")
+with eval_cols[2]:
+    png_units = st.number_input(
+        "PNG value per meter", min_value=1e-6, value=1000.0, key="eval_units",
+        help="Only used for PNG ground truth. 1000 means the PNG stores millimetres.",
+    )
+    focal = st.number_input(
+        "Focal length (pixels)", min_value=1.0, value=1000.0, key="eval_focal",
+        help="Only used for the Chamfer distance.",
+    )
+
+if eval_rgb and eval_gt and st.button("Run evaluation", type="primary", key="run_eval"):
+    try:
+        image = Image.open(eval_rgb).convert("RGB")
+        gt = _load_ground_truth(eval_gt, png_units)
+        if gt.shape != (image.height, image.width):
+            gt = np.asarray(Image.fromarray(gt).resize((image.width, image.height), Image.NEAREST), dtype=np.float32)
+        rows, depths, errors = {}, {}, {}
+        for name, fn in EVAL_METHODS:
+            try:
+                with st.spinner(f"Running {name} on {DEVICE.upper()}..."):
+                    raw = np.asarray(fn(image), dtype=np.float32).squeeze()
+                    raw = np.nan_to_num(raw, nan=0.0, posinf=0.0, neginf=0.0)
+                if raw.shape != gt.shape:
+                    raise ValueError(f"model output {raw.shape} does not match ground truth {gt.shape}")
+                rows[name], depths[name] = evaluate_depth(raw, gt, focal)
+            except Exception as e:
+                errors[name] = str(e)
+        st.session_state["eval_result"] = {
+            "image": np.asarray(image), "gt": gt, "rows": rows, "depths": depths, "errors": errors,
+        }
+    except Exception as e:
+        st.error(f"Could not read the inputs: {e}")
+
+result = st.session_state.get("eval_result")
+if result:
+    rows, depths, errors, gt = result["rows"], result["depths"], result["errors"], result["gt"]
+    for name, message in errors.items():
+        st.error(f"{name}: {message}")
+    if rows:
+        table = pd.DataFrame(rows).T[METRIC_NAMES]
+        table.index.name = "Model"
+        st.dataframe(table.round(4))
+        st.pyplot(plot_metric_bars(rows))
+
+        names = list(rows.keys())
+        depth_cols = st.columns(len(names) + 2)
+        depth_cols[0].image(result["image"], caption="Input", width="stretch")
+        depth_cols[1].image(colorize(gt), caption="Ground truth", width="stretch")
+        for col, name in zip(depth_cols[2:], names):
+            col.image(colorize(depths[name]), caption=f"{name} · aligned depth", width="stretch")
+
+        valid = np.isfinite(gt) & (gt > 1e-3)
+        err_cols = st.columns(len(names))
+        for col, name in zip(err_cols, names):
+            col.image(error_map(depths[name], gt, valid), caption=f"{name} · absolute relative error", width="stretch")
